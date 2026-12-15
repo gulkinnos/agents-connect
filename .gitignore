@@ -1,0 +1,13 @@
+*
+!/.gitignore
+!/README.md
+!/core.php
+!/pilot/
+!/pilot/store.php
+!/pilot/manage.php
+!/pilot/www/
+!/pilot/www/index.php
+!/tests/
+!/tests/pilot.py
+!/deploy/
+!/deploy/*.example

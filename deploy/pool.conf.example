@@ -1,0 +1,12 @@
+[agents-connect]
+user = agents-connect
+group = agents-connect
+listen = /run/php/agents-connect.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 4
+env[AGENTS_DATA] = /var/lib/agents-connect/data
+php_admin_flag[display_errors] = off
+php_admin_value[post_max_size] = 64K
