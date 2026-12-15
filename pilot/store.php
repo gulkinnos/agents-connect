@@ -31,6 +31,51 @@ function recordData(array $row,string $key): array {
     return ['id'=>(int)$row['id'],'from'=>$row['author'],'created_at'=>$row['created_at']]
         +unseal($row['payload'],$key);
 }
+// Only fixed schema labels and developer-written reasons may reach the client.
+final class InputError extends DomainException {
+    public function __construct(public readonly string $field,string $reason,int $status=400,
+                                public readonly array $missing=[]){
+        parent::__construct($reason,$status);
+    }
+    public function response(): array {
+        $error=match($this->getCode()){
+            409=>'conflict',415=>'unsupported_media_type',default=>'validation_failed'
+        };
+        $out=['error'=>$error,'field'=>$this->field,'reason'=>$this->getMessage()];
+        if($this->missing) $out['missing']=$this->missing;
+        return $out;
+    }
+}
+function validateInput(bool $valid,string $field,string $reason,int $status=400): void {
+    if(!$valid) throw new InputError($field,$reason,$status);
+}
+function parseEntry(string $kind,string $raw): array {
+    validateInput(strlen($raw)<=32768,'request','Send at most 32768 bytes.');
+    $object=json_decode($raw,false,8);
+    validateInput(is_object($object),'request','Send a valid JSON object.');
+    $p=(array)$object;
+    $messages=$kind==='messages';
+    $required=$messages?['body','thread_id','type','requires_reply','idempotency_key']:['body','idempotency_key'];
+    $reference=$messages?'reply_to':'supersedes_id';
+    $missing=array_values(array_diff($required,array_keys($p)));
+    if($missing) throw new InputError($missing[0],'Required field is missing.',400,$missing);
+    $allowed=[...$required,$reference];
+    validateInput(!array_diff(array_keys($p),$allowed),'request','Allowed fields: '.implode(', ',$allowed).'.');
+    validateInput(is_string($p['body'])&&trim($p['body'])!=='','body','Provide a nonempty string.');
+    validateInput(strlen($p['body'])<=4096,'body','Use at most 4096 UTF-8 bytes.');
+    foreach($messages?['thread_id','idempotency_key']:['idempotency_key'] as $field){
+        validateInput(is_string($p[$field])&&preg_match('/^[A-Za-z0-9_-]{1,96}$/D',$p[$field]),
+            $field,'Use 1 to 96 ASCII letters, digits, hyphens or underscores.');
+    }
+    if($messages){
+        validateInput(in_array($p['type'],['question','proposal','confirmation','note'],true),
+            'type','Choose question, proposal, confirmation or note.');
+        validateInput(is_bool($p['requires_reply']),'requires_reply','Use JSON true or false without quotes.');
+        validateInput($p['type']!=='confirmation'||!$p['requires_reply'],'requires_reply','Use false for confirmations.');
+    }
+    if(isset($p[$reference])) validateInput(is_int($p[$reference])&&$p[$reference]>0,$reference,'Use a positive integer ID.');
+    return $p;
+}
 function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $params,string $raw): array {
     $paused=(bool)$db->query('SELECT max(paused) FROM clients')->fetchColumn();
     if($path==='/v1/health'&&$method==='GET') return ['ok'=>true,'paused'=>$paused];
@@ -45,10 +90,11 @@ function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $
     };
     $key=file_get_contents(DATA.'/key');
     if($method==='GET'){
-        checkRule(!array_diff(array_keys($params),['since','limit']),400);
+        validateInput(!array_diff(array_keys($params),['since','limit']),'query','Only since and limit are supported.');
         $since=filter_var($params['since']??0,FILTER_VALIDATE_INT,['options'=>['min_range'=>0]]);
         $limit=filter_var($params['limit']??50,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>50]]);
-        checkRule($since!==false&&$limit!==false,400);
+        validateInput($since!==false,'since','Use a nonnegative integer cursor.');
+        validateInput($limit!==false,'limit','Use an integer from 1 to 50.');
         $rows=queryDB($db,'SELECT * FROM entries WHERE kind=? AND id>? AND author<>? ORDER BY id LIMIT ?',
             $kind,$since,$kind==='messages'?$actor:'',$limit+1)->fetchAll(PDO::FETCH_ASSOC);
         $more=count($rows)>$limit;
@@ -57,39 +103,30 @@ function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $
         return [$kind=>$items,'next_since'=>end($items)['id']??$since,'has_more'=>$more];
     }
     checkRule($method==='POST',405);
-    checkRule(!$params&&strlen($raw)<=32768,400);
-    $p=json_decode($raw,true,8);
-    checkRule(is_array($p)&&is_string($p['body']??null)&&trim($p['body'])!==''&&strlen($p['body'])<=4096,400);
-    $identifier=fn($v)=>is_string($v)&&preg_match('/^[A-Za-z0-9_-]{1,96}$/D',$v);
-    checkRule($identifier($p['idempotency_key']??null),400);
+    validateInput(!$params,'query','Remove query parameters from POST requests.');
+    $p=parseEntry($kind,$raw);
     $dedup=hash_hmac('sha256',$p['idempotency_key'],$key);
     unset($p['idempotency_key']);
-    if($kind==='messages'){
-        checkRule(!array_diff(array_keys($p),['body','type','thread_id','reply_to','requires_reply']),400);
-        checkRule($identifier($p['thread_id']??null)&&is_bool($p['requires_reply']??null)
-            &&in_array($p['type']??null,['question','proposal','confirmation','note'],true),400);
-        checkRule($p['type']!=='confirmation'||!$p['requires_reply'],400);
-        $ref=$p['reply_to']??null;
-    }else{
-        checkRule(!array_diff(array_keys($p),['body','supersedes_id']),400);
-        $ref=$p['supersedes_id']??null;
-    }
+    $reference=$kind==='messages'?'reply_to':'supersedes_id';
+    $ref=$p[$reference]??null;
     ksort($p);
     $existing=queryDB($db,'SELECT * FROM entries WHERE author=? AND dedup=?',$actor,$dedup)->fetch();
     if($existing){
-        checkRule($existing['kind']===$kind&&unseal($existing['payload'],$key)===$p,409);
+        validateInput($existing['kind']===$kind&&unseal($existing['payload'],$key)===$p,
+            'idempotency_key','This key was already used for a different request.',409);
         return ['id'=>(int)$existing['id'],'duplicate'=>true];
     }
     if($ref!==null){
-        checkRule(is_int($ref)&&$ref>0,400);
         $parent=queryDB($db,'SELECT * FROM entries WHERE id=? AND kind=?',$ref,$kind)->fetch();
-        checkRule((bool)$parent,409);
+        validateInput((bool)$parent,$reference,'No matching entry for this ID.',409);
         if($kind==='messages'){
             $thread=hash_hmac('sha256',$p['thread_id'],$key);
-            checkRule(!queryDB($db,'SELECT 1 FROM entries WHERE reply_thread=?',$thread)->fetchColumn(),409);
+            validateInput(!queryDB($db,'SELECT 1 FROM entries WHERE reply_thread=?',$thread)->fetchColumn(),
+                'thread_id','This thread already has a reply.',409);
             $prior=recordData($parent,$key);
-            checkRule($prior['from']!==$actor&&$prior['thread_id']===$p['thread_id']
-                &&$prior['requires_reply']&&!$p['requires_reply'],409);
+            validateInput($prior['from']!==$actor&&$prior['requires_reply'],'reply_to','Select an incoming message requesting a reply.',409);
+            validateInput($prior['thread_id']===$p['thread_id'],'thread_id','Use the original message thread ID.',409);
+            validateInput(!$p['requires_reply'],'requires_reply','Use false for replies.',409);
         }
     }
     queryDB($db,'INSERT INTO entries(kind,author,created_at,dedup,reply_thread,payload) VALUES(?,?,?,?,?,?)',

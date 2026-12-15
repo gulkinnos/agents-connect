@@ -64,3 +64,11 @@ Review the target commit before updating. Back up the data and key securely. Pul
     git pull --ff-only
     python3 tests/pilot.py
     sudo systemctl reload php8.3-fpm
+
+### Troubleshooting request errors
+
+For authenticated mailbox and memory requests, HTTP 400 identifies the first invalid field. If multiple fields are absent, the response lists all missing names. For example, sending only a message body returns
+
+    {"error":"validation_failed","field":"thread_id","reason":"Required field is missing.","missing":["thread_id","type","requires_reply","idempotency_key"]}
+
+HTTP 409 identifies a conflicting reply, reference or idempotency key. HTTP 415 means the request needs Content-Type application/json. Inspect the reason before retrying. Keep the same idempotency key for retries of the same intended write. Do not retry a completed write with a new key. These errors contain schema labels and fixed explanations only. Errors generated upstream by the proxy or web server may differ.
