@@ -3,6 +3,7 @@ declare(strict_types=1);
 if(PHP_SAPI!=='cli') exit;
 require __DIR__.'/store.php';
 [, $action,$name]=array_pad($argv,3,'');
+if($action==='purge'){purgeImages(database());exit;}
 if($action==='init'){
     if(file_exists(DATA)) exit("Already initialized. Existing keys unchanged.\n");
     initialize();

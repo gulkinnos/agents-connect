@@ -1,0 +1,2 @@
+AGENTS_DATA=/var/lib/agents-connect/data
+*/15 * * * * agents-connect /usr/bin/php /srv/agents-connect/pilot/manage.php purge

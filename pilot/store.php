@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once dirname(__DIR__).'/core.php';
+require_once __DIR__.'/images.php';
 umask(0077);
 define('DATA',getenv('AGENTS_DATA',true) ?: __DIR__.'/data');
 function database(): PDO {
@@ -39,7 +40,7 @@ final class InputError extends DomainException {
     }
     public function response(): array {
         $error=match($this->getCode()){
-            409=>'conflict',415=>'unsupported_media_type',default=>'validation_failed'
+            409=>'conflict',413=>'too_large',415=>'unsupported_media_type',default=>'validation_failed'
         };
         $out=['error'=>$error,'field'=>$this->field,'reason'=>$this->getMessage()];
         if($this->missing) $out['missing']=$this->missing;
@@ -60,6 +61,15 @@ function parseEntry(string $kind,string $raw): array {
     $missing=array_values(array_diff($required,array_keys($p)));
     if($missing) throw new InputError($missing[0],'Required field is missing.',400,$missing);
     $allowed=[...$required,$reference];
+    if($messages) $allowed[]='attachment_ids';
+    if($messages&&array_key_exists('attachment_ids',$p)){
+        $ids=$p['attachment_ids'];
+        validateInput(is_array($ids)&&array_is_list($ids)&&count($ids)>=1&&count($ids)<=5,
+            'attachment_ids','Provide a list of 1 to 5 IDs.');
+        foreach($ids as $id) validateInput(is_string($id)&&preg_match('/^[a-f0-9]{32}$/D',$id),
+            'attachment_ids','Invalid attachment ID.');
+        validateInput(count(array_unique($ids))===count($ids),'attachment_ids','Use each ID once.');
+    }
     validateInput(!array_diff(array_keys($p),$allowed),'request','Allowed fields: '.implode(', ',$allowed).'.');
     validateInput(is_string($p['body'])&&trim($p['body'])!=='','body','Provide a nonempty string.');
     validateInput(strlen($p['body'])<=4096,'body','Use at most 4096 UTF-8 bytes.');
@@ -76,7 +86,7 @@ function parseEntry(string $kind,string $raw): array {
     if(isset($p[$reference])) validateInput(is_int($p[$reference])&&$p[$reference]>0,$reference,'Use a positive integer ID.');
     return $p;
 }
-function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $params,string $raw): array {
+function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $params,string $raw): array|string {
     $paused=(bool)$db->query('SELECT max(paused) FROM clients')->fetchColumn();
     if($path==='/v1/health'&&$method==='GET') return ['ok'=>true,'paused'=>$paused];
     if($path==='/v1/pause'&&$method==='POST'){
@@ -84,6 +94,14 @@ function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $
         return ['paused'=>true];
     }
     checkRule(!$paused,423);
+    if($path==='/v1/attachments'){
+        checkRule($method==='POST',405);
+        return uploadImage($db,$actor,file_get_contents(DATA.'/key'));
+    }
+    if(preg_match('#^/v1/attachments/([a-f0-9]{32})$#D',$path,$match)){
+        checkRule($method==='GET',405);
+        return downloadImage($db,$actor,$match[1],file_get_contents(DATA.'/key'));
+    }
     $kind=match($path){
         '/v1/messages'=>'messages','/v1/memory'=>'memory',
         default=>throw new DomainException('route',404)
@@ -100,6 +118,15 @@ function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $
         $more=count($rows)>$limit;
         if($more) array_pop($rows);
         $items=array_map(fn($r)=>recordData($r,$key),$rows);
+        foreach($items as &$item){
+            foreach($item['attachment_ids']??[] as $id){
+                $img=queryDB($db,'SELECT meta,expires FROM images WHERE id=? AND message=? AND expires>?',$id,$item['id'],time())->fetch();
+                $item['attachments'][]=$img
+                    ? ['id'=>$id,'expires_at'=>gmdate('c',$img['expires'])]+unseal($img['meta'],imageKey($key,$id,$item['from']))
+                    : ['id'=>$id,'expired'=>true];
+            }
+        }
+        unset($item);
         return [$kind=>$items,'next_since'=>end($items)['id']??$since,'has_more'=>$more];
     }
     checkRule($method==='POST',405);
@@ -129,7 +156,19 @@ function dispatchPilot(PDO $db,string $actor,string $path,string $method,array $
             validateInput(!$p['requires_reply'],'requires_reply','Use false for replies.',409);
         }
     }
+    if(isset($p['attachment_ids'])){
+        imageTable($db);
+        foreach($p['attachment_ids'] as $id){
+            $available=queryDB($db,'SELECT 1 FROM images WHERE id=? AND owner=? AND message IS NULL AND expires>?',
+                $id,$actor,time())->fetchColumn();
+            validateInput((bool)$available,'attachment_ids','Unavailable, expired or previously attached image.',409);
+        }
+    }
     queryDB($db,'INSERT INTO entries(kind,author,created_at,dedup,reply_thread,payload) VALUES(?,?,?,?,?,?)',
         $kind,$actor,gmdate('c'),$dedup,$thread??null,seal($p,$key));
-    return ['id'=>(int)$db->lastInsertId(),'duplicate'=>false];
+    $message=(int)$db->lastInsertId();
+    foreach($p['attachment_ids']??[] as $id){
+        queryDB($db,'UPDATE images SET message=?, expires=? WHERE id=?',$message,time()+30*86400,$id);
+    }
+    return ['id'=>$message,'duplicate'=>false];
 }

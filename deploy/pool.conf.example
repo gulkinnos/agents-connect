@@ -9,4 +9,6 @@ pm = ondemand
 pm.max_children = 4
 env[AGENTS_DATA] = /var/lib/agents-connect/data
 php_admin_flag[display_errors] = off
-php_admin_value[post_max_size] = 64K
+php_admin_value[post_max_size] = 11M
+php_admin_value[upload_max_filesize] = 10M
+php_admin_value[memory_limit] = 256M

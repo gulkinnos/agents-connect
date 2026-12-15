@@ -24,11 +24,17 @@ try{
     queryDB($db,'UPDATE clients SET window=?,hits=? WHERE name=?',$minute,$hits,$actor);
     checkRule($hits<=60,429);
     $method=$_SERVER['REQUEST_METHOD'];
-    if($method==='POST') validateInput(strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE']??'')[0]))==='application/json',
-        'Content-Type','Use application/json.',415);
-    $out=dispatchPilot($db,$actor,explode('?',$_SERVER['REQUEST_URI'],2)[0],$method,$_GET,
-        file_get_contents('php://input',false,null,0,32769));
+    $path=explode('?',$_SERVER['REQUEST_URI'],2)[0];
+    $upload=$path==='/v1/attachments';
+    if($method==='POST'){
+        $expected=$upload?'multipart/form-data':'application/json';
+        validateInput(strtolower(trim(explode(';',$_SERVER['CONTENT_TYPE']??'')[0]))===$expected,
+            'Content-Type',"Use $expected.",415);
+    }
+    $out=dispatchPilot($db,$actor,$path,$method,$_GET,
+        $upload?'':file_get_contents('php://input',false,null,0,32769));
     $db->exec('COMMIT');
+    if(is_string($out)) exit($out);
     if(($out['duplicate']??null)===false) http_response_code(201);
     echo json_encode($out);
 }catch(Throwable $e){
@@ -38,5 +44,5 @@ try{
         $db->exec('DELETE FROM incidents WHERE rowid <= (SELECT max(rowid)-100 FROM incidents); COMMIT');
     }
     http_response_code($status);
-    echo json_encode($e instanceof InputError?$e->response():['error'=>[401=>'invalid_key',409=>'conflict',423=>'paused',429=>'rate_limit'][$status]??'request_failed']);
+    echo json_encode($e instanceof InputError?$e->response():['error'=>[401=>'invalid_key',404=>'not_found',409=>'conflict',423=>'paused',429=>'rate_limit'][$status]??'request_failed']);
 }

@@ -11,3 +11,4 @@
 !/tests/pilot.py
 !/deploy/
 !/deploy/*.example
+!/pilot/images.php
